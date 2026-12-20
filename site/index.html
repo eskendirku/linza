@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Локальный анализ признаков ИИ в университетских работах на русском и английском.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Линза · Проверка университетских работ</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./vendor/zip/zip-native.min.js"></script>
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="page-width header-inner">
+      <a class="brand" href="./" aria-label="Линза, главная"><span class="brand-mark" aria-hidden="true"></span>Линза<span class="brand-dot">.</span></a>
+      <button class="text-button methodology" type="button" data-method>Методика <span aria-hidden="true">↗</span></button>
+    </div>
+  </header>
+
+  <main class="page-width">
+    <section class="intro" aria-labelledby="page-title">
+      <div>
+        <p class="eyebrow"><span aria-hidden="true"></span> Академический детектор ИИ</p>
+        <h1 id="page-title">Проверка<br>университетских работ<span class="brand-dot">.</span></h1>
+        <p class="intro-text">Загрузите работу и посмотрите, какие фрагменты стоит перечитать. Анализ для русского и английского текста.</p>
+      </div>
+      <div class="lens-art" aria-hidden="true"><div class="lens-grid"></div><div class="lens-ring"><i></i><i></i><i></i><i></i></div></div>
+    </section>
+
+    <div class="workspace">
+      <section class="panel source" aria-labelledby="source-title">
+        <div class="panel-head"><h2 id="source-title">Документ</h2><button class="text-button" type="button" id="sample-button">Открыть пример <span aria-hidden="true">↗</span></button></div>
+        <div class="switch" aria-label="Способ ввода">
+          <button type="button" data-input="file" aria-pressed="true" aria-controls="file-panel">Загрузить файл</button>
+          <button type="button" data-input="text" aria-pressed="false" aria-controls="text-panel">Вставить текст</button>
+        </div>
+        <div id="file-panel">
+          <input id="file" type="file" accept=".docx,.pdf" hidden>
+          <button id="drop" type="button" class="drop" aria-describedby="file-detail">
+            <span class="file-icon" aria-hidden="true"><i></i><i></i></span>
+            <strong id="drop-label">Выберите файл</strong>
+            <span id="file-detail">или перетащите PDF или DOCX сюда</span>
+          </button>
+          <div class="file-limits"><span>PDF / DOCX</span><span>До 150 страниц · 30 МБ</span></div>
+        </div>
+        <div id="text-panel" hidden>
+          <label class="sr-only" for="pasted">Текст работы</label>
+          <textarea id="pasted" spellcheck="false" maxlength="650000" placeholder="Вставьте текст работы с разделением на абзацы"></textarea>
+          <div class="file-limits"><span>Русский / английский</span><span>До 60 000 слов</span></div>
+        </div>
+        <div class="action-row">
+          <button class="primary" type="button" id="analyze" disabled>Проверить <span aria-hidden="true">→</span></button>
+          <span class="private"><i aria-hidden="true"></i> Только в вашем браузере</span>
+        </div>
+        <p id="status" class="status" role="status" hidden></p>
+        <p id="error" class="error" role="alert" hidden></p>
+      </section>
+
+      <aside class="panel settings" aria-labelledby="settings-title">
+        <div class="panel-head"><h2 id="settings-title">Строгость</h2><span class="tune-icon" aria-hidden="true"><i></i><i></i><i></i></span></div>
+        <p class="muted settings-intro">Как много фрагментов показать для ручной проверки?</p>
+        <fieldset id="mode">
+          <legend class="sr-only">Режим чувствительности</legend>
+          <label><input name="mode" type="radio" value="0" checked><span>Осторожный</span></label>
+          <label><input name="mode" type="radio" value="1"><span>Умеренный</span></label>
+          <label><input name="mode" type="radio" value="2"><span>Чувствительный</span></label>
+        </fieldset>
+        <p class="mode-detail" id="mode-detail" aria-live="polite"></p>
+        <div class="note"><span class="info-icon" aria-hidden="true">i</span><p>Используйте отметки для ручного просмотра. Для решения об авторстве нужна самостоятельная проверка.</p></div>
+      </aside>
+    </div>
+
+    <section class="panel results" id="results" aria-labelledby="results-title" hidden>
+      <div class="panel-head report-head">
+        <div><h2 id="results-title" tabindex="-1">Результат проверки</h2><p class="muted report-name" id="report-name"></p></div>
+        <button class="text-button" type="button" id="clear">Очистить <span aria-hidden="true">×</span></button>
+      </div>
+      <div class="stats" aria-live="polite">
+        <div><output id="flag-count">0</output><span>Для просмотра</span></div>
+        <div><output id="scored-count">0</output><span>Проверено</span></div>
+        <div><output id="excluded-count">0</output><span>Пропущено</span></div>
+      </div>
+      <p class="report-note muted" id="report-note"></p>
+      <div class="filters" aria-label="Фильтр фрагментов">
+        <button type="button" data-filter="all" aria-pressed="true">Все фрагменты</button>
+        <button type="button" data-filter="flagged" aria-pressed="false">Для просмотра</button>
+        <button type="button" data-filter="excluded" aria-pressed="false">Пропущенные</button>
+      </div>
+      <div id="fragments"></div>
+      <div class="pager" id="pager" hidden>
+        <button type="button" class="text-button" id="previous">← Назад</button>
+        <span id="pager-position" role="status"></span>
+        <button type="button" class="text-button" id="next">Дальше →</button>
+      </div>
+    </section>
+
+    <footer><span>Линза · Проверка академического текста</span><span>Бесплатно · Без регистрации</span></footer>
+  </main>
+
+  <dialog id="method" aria-labelledby="method-title">
+    <div class="panel-head">
+      <h2 id="method-title">Методика</h2>
+      <form method="dialog"><button class="text-button close" type="submit" aria-label="Закрыть">×</button></form>
+    </div>
+    <p>Линза сравнивает признаки академического текста с образцами человеческого письма, ИИ-генерации и ИИ-редактуры. Для русского и английского используются отдельные модели. По одному фрагменту нельзя надёжно определить, сгенерирован ли он целиком или переписан.</p>
+    <p>Документ разбивается на текстовые фрагменты. Заголовки, распознаваемые ссылки, формулы, библиография и фрагменты короче 35 слов пропускаются. Качество извлечения текста зависит от разметки документа. Для PDF нужен текстовый слой.</p>
+    <p>Для PDF лимит в 150 страниц проверяется точно. Для DOCX используется сохранённая информация Word, если она есть, и предел в 60 000 слов или 650 000 символов. Число страниц DOCX зависит от настроек печати.</p>
+    <p>Строгость меняет порог подсветки. Частота ошибок зависит от жанра, длины текста и способа генерации. Файлы обрабатываются в памяти браузера.</p>
+    <details id="metrics-details"><summary>Результаты на открытых корпусах</summary><div id="metrics"></div></details>
+  </dialog>
+</body>
+</html>
