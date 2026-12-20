@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Локальный анализ признаков ИИ в университетских работах на русском и английском.">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>Линза · Проверка университетских работ</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./styles.css">
@@ -78,14 +78,41 @@
         <button class="text-button" type="button" id="clear">Очистить <span aria-hidden="true">×</span></button>
       </div>
       <div class="stats" aria-live="polite">
-        <div><output id="flag-count">0</output><span>Для просмотра</span></div>
-        <div><output id="scored-count">0</output><span>Проверено</span></div>
-        <div><output id="excluded-count">0</output><span>Пропущено</span></div>
+        <div><output id="flag-count">0</output><span>Отметки по тексту</span></div>
+        <div><output id="format-count">0</output><span>Блоки с особенностями оформления</span></div>
+        <div><output id="scored-count">0</output><span>Проверено моделью</span></div>
+        <div><output id="excluded-count">0</output><span>Пропущено моделью</span></div>
       </div>
       <p class="report-note muted" id="report-note"></p>
+      <div class="reader-tools">
+        <div class="switch" aria-label="Просмотр результата">
+          <button type="button" data-view="document" aria-pressed="true">Документ</button>
+          <button type="button" data-view="pdf" aria-pressed="false" hidden>Оригинал PDF</button>
+          <button type="button" data-view="fragments" aria-pressed="false">Фрагменты</button>
+        </div>
+        <div id="jump" hidden>
+          <button type="button" id="back-mark" aria-label="Предыдущая отметка">↑</button>
+          <span id="mark-position" aria-live="polite"></span>
+          <button type="button" id="forward-mark" aria-label="Следующая отметка">↓</button>
+        </div>
+      </div>
+      <div id="reader">
+        <div id="paper"></div>
+      </div>
+      <div id="original" hidden>
+        <div class="pdf-controls">
+          <button type="button" id="pdf-back" class="text-button">← Назад</button>
+          <label>Страница <select id="pdf-page"></select></label>
+          <button type="button" id="pdf-forward" class="text-button">Дальше →</button>
+        </div>
+        <p id="pdf-status" role="status"></p>
+        <div id="pdf-sheet"></div>
+      </div>
+      <div id="cards" hidden>
       <div class="filters" aria-label="Фильтр фрагментов">
         <button type="button" data-filter="all" aria-pressed="true">Все фрагменты</button>
         <button type="button" data-filter="flagged" aria-pressed="false">Для просмотра</button>
+        <button type="button" data-filter="format" aria-pressed="false">Оформление</button>
         <button type="button" data-filter="excluded" aria-pressed="false">Пропущенные</button>
       </div>
       <div id="fragments"></div>
@@ -93,6 +120,7 @@
         <button type="button" class="text-button" id="previous">← Назад</button>
         <span id="pager-position" role="status"></span>
         <button type="button" class="text-button" id="next">Дальше →</button>
+      </div>
       </div>
     </section>
 
@@ -105,7 +133,9 @@
       <form method="dialog"><button class="text-button close" type="submit" aria-label="Закрыть">×</button></form>
     </div>
     <p>Линза сравнивает признаки академического текста с образцами человеческого письма, ИИ-генерации и ИИ-редактуры. Для русского и английского используются отдельные модели. По одному фрагменту нельзя надёжно определить, сгенерирован ли он целиком или переписан.</p>
-    <p>Документ разбивается на текстовые фрагменты. Заголовки, распознаваемые ссылки, формулы, библиография и фрагменты короче 35 слов пропускаются. Качество извлечения текста зависит от разметки документа. Для PDF нужен текстовый слой.</p>
+    <p>Модель пропускает распознанные заголовки, ссылки, формулы, библиографию, инструкции участникам и фрагменты короче 35 слов. В осторожном режиме для 35–59 слов нужны два разных речевых признака или дополнительный сигнал оформления при превышении порога модели.</p>
+    <p>Фиолетовая отметка указывает на возможную вставку. В DOCX проверяются сочетания повторяющейся заливки со стилем ds-markdown-paragraph или с невидимыми символами в нескольких пунктах списка. Также учитываются остатки Markdown рядом со списками или в соседних абзацах и служебные маркеры цитат. Один шрифт, жирные подписи и обычные списки отметок не дают. Источник вставки и авторство требуют проверки.</p>
+    <p>В режиме «Документ» текст показан в порядке извлечения с упрощённой вёрсткой. В DOCX могут отличаться нумерация, формулы, рисунки и разбиение на страницы. Для PDF доступен оригинал с постраничной навигацией. Для анализа нужен текстовый слой.</p>
     <p>Для PDF лимит в 150 страниц проверяется точно. Для DOCX используется сохранённая информация Word, если она есть, и предел в 60 000 слов или 650 000 символов. Число страниц DOCX зависит от настроек печати.</p>
     <p>Строгость меняет порог подсветки. Частота ошибок зависит от жанра, длины текста и способа генерации. Файлы обрабатываются в памяти браузера.</p>
     <details id="metrics-details"><summary>Результаты на открытых корпусах</summary><div id="metrics"></div></details>

@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { chunks, detectLanguage, features, MIN_WORDS, normalize, score, wordsIn } from "../site/analysis.mjs";
+import { chunks, detectLanguage, features, isFlagged, MIN_WORDS, normalize, score, shortWeakSignal, wordsIn } from "../site/analysis.mjs";
 
 const dataset = new URL("../.data/records.jsonl", import.meta.url);
 const samples = { ru: [], en: [] };
@@ -21,7 +21,7 @@ for await (const line of createInterface({ input: createReadStream(dataset), crl
     previous.conflict = true;
     continue;
   }
-  const sample = { source, split, kind, values: features(passage, language) };
+  const sample = { source, split, kind, language, wordCount: wordsIn(passage).length, values: features(passage, language) };
   seen[language].set(key, sample);
   samples[language].push(sample);
 }
@@ -80,9 +80,15 @@ function measure(rows, model) {
   for (const [source, group] of Object.entries(Object.groupBy(rows, row => row.source))) {
     const counts = {};
     for (const [kind, bucket] of Object.entries(Object.groupBy(group, row => row.kind))) {
-      const scores = bucket.map(row => score(row.values, model));
+      const passages = bucket.map(row => ({
+        language: row.language,
+        score: score(row.values, model),
+        shortWeak: shortWeakSignal(row.wordCount, row.values),
+      }));
+      const models = { [bucket[0].language]: model };
       counts[kind] = {
-        total: scores.length, flags: model.thresholds.map(threshold => scores.filter(value => value >= threshold).length),
+        total: passages.length,
+        flags: model.thresholds.map((_, mode) => passages.filter(part => isFlagged(part, models, mode)).length),
       };
     }
     report[source] = counts;

@@ -146,7 +146,9 @@ export function features(text, language) {
 
 const REFERENCE_HEADING = /^(?:\d+(?:\.\d+)*\.?\s+)?(?:список (?:литературы|источников|использованн\p{L}+ (?:литературы|источников))|библиография|references|bibliography|works cited|литература)\s*[:.]?$/iu;
 const APPENDIX_HEADING = /^(?:приложение|appendix)\s+[\p{L}\d]+[.:]?\s*(?:[^.!?]{0,80})$/iu;
-const NON_PROSE = /^(?:\s*\[\d+\]|\s*https?:\/\/|\s*doi\s*:|\s*10\.\d{4,9}\/|\s*\b(?:def|import|from)\s+\S+|\s*(?:figure|fig\.|рисунок|рис\.|table|таблица)\s+\d+)/iu;
+const NON_PROSE = /^(?:\[\d+\]|https?:\/\/|doi\s*:|10\.\d{4,9}\/|(?:def|import)\s+\w+|from\s+\S+\s+import\s+|(?:figure|fig\.|рисунок|рис\.|table|таблица)\s+\d+)/iu;
+const NEW_REPORT = /^(?:министерство (?:науки|образования)|(?:лабораторная|практическая) работа(?:\s*(?:№|No|\d|[.:«"]|$))|(?:цель(?: работы)?|ход работы|экспериментальное задание)\s*[:.]|(?:lab(?:oratory)? report|experiment)\s*(?:#?\d+|:|$))/iu;
+const INSTRUCTION = /^(?:\d+[.)]\s*)?(?:инструкци[яи] (?:испытуем\p{L}*|участник\p{L}*|респондент\p{L}*)|instructions (?:to|for) (?:the )?participants)\s*[^.!?]{0,60}[:.]/iu;
 
 export function isReferenceHeading(text) {
   return REFERENCE_HEADING.test(text);
@@ -154,16 +156,19 @@ export function isReferenceHeading(text) {
 
 export function prepareBlocks(blocks) {
   let references = false;
-  return blocks.flatMap(block => {
+  return blocks.flatMap((block, sourceIndex) => {
     const text = normalize(block.text);
     if (!text) return [];
-    if (isReferenceHeading(text)) references = true;
-    if (APPENDIX_HEADING.test(text)) references = false;
+    if (block.kind !== "table") {
+      if (isReferenceHeading(text)) references = true;
+      if (APPENDIX_HEADING.test(text) || NEW_REPORT.test(text)) references = false;
+    }
     const sequence = wordsIn(text);
     const language = detectLanguage(sequence);
     const excluded = references ? "Список источников"
       : block.kind === "table" ? "Таблица"
       : block.kind === "heading" ? "Заголовок"
+      : INSTRUCTION.test(text) ? "Инструкция участнику"
       : NON_PROSE.test(text) || (text.match(/[=<>^{}∑∫±×÷]/g)?.length ?? 0) > Math.max(5, sequence.length / 5)
         ? "Формула, код, подпись или ссылка"
         : /^\s*[«“"][\s\S]+[»”"]\s*[.\d\s\[\]]*$/u.test(text) ? "Цитата"
@@ -173,11 +178,48 @@ export function prepareBlocks(blocks) {
     return parts.map(part => {
       const wordCount = wordsIn(part).length;
       return {
-        ...block, text: part, language, wordCount,
+        ...block, sourceIndex, text: part, language, wordCount,
         excluded: excluded ?? (wordCount < MIN_WORDS ? "Меньше 35 слов" : null),
       };
     });
   });
+}
+
+// Formatting belongs to the source paragraph, even when it is split into chunks.
+// Keep it separate from the classifier trained on plain text.
+function formattingNotes(blocks) {
+  const notes = new Map();
+  const candidates = blocks.filter((block, index) =>
+    (!index || blocks[index - 1].sourceIndex !== block.sourceIndex)
+    && (!block.excluded || block.excluded === "Меньше 35 слов"));
+  const markdown = /(?:\*\*[^*\n]{2,100}\*\*|^#{1,5}\s+\p{L}|\[[^\]\n]{2,90}\]\(https?:\/\/[^)\s]+\))/u;
+  const marker = /^(?:[-*•▪]\s+|\d+[.)]\s+)/u;
+  for (let i = 0; i < candidates.length; i++) {
+    const block = candidates[i];
+    const neighbours = candidates.slice(Math.max(0, i - 3), i + 4)
+      .filter(other => Math.abs(block.sourceIndex - other.sourceIndex) <= 3 && other.page === block.page);
+    const evidence = [];
+    if (block.importStyle && block.fill && neighbours.some(other =>
+      other !== block && other.importStyle && other.fill === block.fill)) {
+      evidence.push("В соседних абзацах сохранились стиль ds-markdown-paragraph и одинаковая фоновая заливка. Возможна вставка из чата.");
+    } else if (block.invisible && block.fill && marker.test(block.text) && block.wordCount >= 10 &&
+      neighbours.filter(other => other.invisible && other.fill === block.fill &&
+        other.wordCount >= 10 && marker.test(other.text)).length >= 3) {
+      evidence.push("В нескольких пунктах списка повторяются невидимые символы и одинаковая заливка. Проверьте происхождение вставки.");
+    }
+    if (markdown.test(block.text)) {
+      if (neighbours.some(other => other !== block && markdown.test(other.text))) {
+        evidence.push("В нескольких абзацах остались видимые маркеры Markdown.");
+      } else if (neighbours.filter(other => marker.test(other.text) || other.list).length >= 3) {
+        evidence.push("В тексте рядом со списком остались видимые маркеры Markdown.");
+      }
+    }
+    if (/contentReference\[oaicite:\d+\]|citeturn\d+(?:search|view)\d+/u.test(block.text)) {
+      evidence.push("Сохранилась служебная разметка цитаты из чата.");
+    }
+    if (evidence.length) notes.set(block.sourceIndex, evidence.join(" "));
+  }
+  return notes;
 }
 
 export function score(values, model) {
@@ -186,9 +228,18 @@ export function score(values, model) {
   }, model.intercept);
 }
 
+export function shortWeakSignal(wordCount, values) {
+  // A single cliché can dominate a short passage after length normalization.
+  return wordCount < 60 && values.slice(0, 4).filter(Boolean).length < 2;
+}
+
 export function assess(blocks, models) {
-  return prepareBlocks(blocks).map((block, index) => {
-    const result = { ...block, id: index + 1 };
+  const prepared = prepareBlocks(blocks);
+  const notes = formattingNotes(prepared);
+  return prepared.map((block, index) => {
+    const formatting = notes.get(block.sourceIndex);
+    const result = { ...block, id: index + 1, formatting };
+    if (formatting) result.formatStart = formatting !== notes.get(prepared[index - 1]?.sourceIndex);
     if (block.excluded || !block.language) return result;
     const model = models[block.language];
     const values = features(block.text, block.language);
@@ -199,6 +250,7 @@ export function assess(blocks, models) {
       contributions.set(group, (contributions.get(group) ?? 0) + contribution);
     });
     result.score = score(values, model);
+    result.shortWeak = shortWeakSignal(block.wordCount, values);
     result.reasons = [...contributions]
       .filter(([, value]) => value > .12)
       .sort((a, b) => b[1] - a[1])
@@ -208,5 +260,7 @@ export function assess(blocks, models) {
 }
 
 export function isFlagged(block, models, mode) {
-  return Number.isFinite(block.score) && block.score >= models[block.language].thresholds[mode];
+  if (!Number.isFinite(block.score)) return false;
+  if (mode === 0 && block.shortWeak && !block.formatting) return false;
+  return block.score >= models[block.language].thresholds[mode];
 }

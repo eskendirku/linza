@@ -13,12 +13,14 @@ function pageLimit() {
 }
 
 function normalizeBlocks(blocks, details) {
-  const cleaned = blocks.map(block => ({ ...block, text: normalize(block.text) })).filter(block => block.text);
+  const cleaned = blocks.map(block => ({
+    ...block, text: normalize(block.text), invisible: /[\u200b\u200c\u2060]/u.test(block.text),
+  }));
   const characters = cleaned.reduce((sum, block) => sum + block.text.length, 0);
   if (characters > MAX_CHARACTERS || cleaned.reduce((sum, block) => sum + wordsIn(block.text).length, 0) > MAX_WORDS) {
     throw new InputError("В документе слишком много текста. Предел проверки — 60 000 слов или 650 000 символов.");
   }
-  if (!cleaned.length) throw new InputError("В документе нет доступного текста.");
+  if (!characters) throw new InputError("В документе нет доступного текста.");
   return { blocks: cleaned, ...details };
 }
 
@@ -54,7 +56,7 @@ async function zipXml(entry, limit = MAX_XML_BYTES) {
   return xmlDocument(parts.join(""));
 }
 
-function wordXmlBlocks(doc) {
+function wordXmlBlocks(doc, styles) {
   const ns = doc.documentElement.namespaceURI;
   if (doc.documentElement.localName !== "document" || ![W, W_STRICT].includes(ns)) {
     throw new InputError("Внутри архива отсутствует основной документ Word.");
@@ -62,6 +64,22 @@ function wordXmlBlocks(doc) {
   const body = doc.getElementsByTagNameNS(ns, "body")[0];
   if (!body) throw new InputError("Не удалось прочитать содержимое Word.");
   const blocks = [];
+  const layout = [];
+  const ids = new Map();
+  function nodeId(node) {
+    if (!ids.has(node)) ids.set(node, ids.size + 1);
+    return ids.get(node);
+  }
+  const styleNames = new Map();
+  for (const style of styles?.getElementsByTagNameNS(ns, "style") ?? []) {
+    const name = style.getElementsByTagNameNS(ns, "name")[0]?.getAttributeNS(ns, "val");
+    styleNames.set(style.getAttributeNS(ns, "styleId"), name);
+  }
+  const attr = (node, tag, key = "val") => node?.getElementsByTagNameNS(ns, tag)[0]?.getAttributeNS(ns, key);
+  const enabled = (node, tag) => {
+    const prop = node?.getElementsByTagNameNS(ns, tag)[0];
+    return Boolean(prop && !["0", "false", "off"].includes(prop.getAttributeNS(ns, "val")));
+  };
   const headings = /^(?:heading|заголовок|title|название|subtitle|подзаголовок)\s*\d*$/iu;
   const paragraphs = body.getElementsByTagNameNS(ns, "p");
   for (const paragraph of paragraphs) {
@@ -73,19 +91,70 @@ function wordXmlBlocks(doc) {
       },
     });
     const parts = [];
+    const runs = [];
+    const properties = paragraph.getElementsByTagNameNS(ns, "pPr")[0];
+    let fill = attr(properties, "shd", "fill");
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (node.localName === "t") parts.push(node.textContent);
-      if (["tab", "br", "cr"].includes(node.localName)) parts.push(" ");
+      if (!["t", "tab", "br", "cr"].includes(node.localName)) continue;
+      const text = node.localName === "t" ? node.textContent : " ";
+      const props = node.parentElement.getElementsByTagNameNS(ns, "rPr")[0];
+      fill ||= attr(props, "shd", "fill");
+      parts.push(text);
+      runs.push({ text, bold: enabled(props, "b"), italic: enabled(props, "i") });
     }
-    const style = paragraph.getElementsByTagNameNS(ns, "pStyle")[0]?.getAttributeNS(ns, "val") ?? "";
-    const kind = paragraph.closest("*|tc") ? "table" : headings.test(style) ? "heading" : "text";
-    blocks.push({ text: parts.join(""), kind });
+    const style = attr(properties, "pStyle") ?? "";
+    const name = styleNames.get(style) || style;
+    const cell = paragraph.closest("*|tc");
+    const kind = cell ? "table" : headings.test(name) ? "heading" : "text";
+    const list = Boolean(attr(properties, "numId"));
+    const importStyle = [style, name].some(value => /^ds-markdown-paragraph$/i.test(value));
+    const images = Array.from(paragraph.getElementsByTagNameNS("*", "blip"),
+      image => image.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "embed")).filter(Boolean);
+    if (!cell && !images.length && !parts.join("").trim()) continue;
+    blocks.push({ text: parts.join(""), kind, list, importStyle,
+      fill: /^[a-f\d]{6}$/i.test(fill) ? fill.toUpperCase() : null });
+    const info = { runs, images, align: attr(properties, "jc") };
+    if (cell) {
+      info.table = nodeId(cell.closest("*|tbl"));
+      info.row = nodeId(cell.closest("*|tr"));
+      info.cell = nodeId(cell);
+      info.span = Math.min(64, Number(attr(cell, "gridSpan")) || 1);
+    }
+    layout.push(info);
   }
   const explicitBreaks = Array.from(body.getElementsByTagNameNS(ns, "br"))
     .filter(node => node.getAttributeNS(ns, "type") === "page").length;
   const renderedBreaks = body.getElementsByTagNameNS(ns, "lastRenderedPageBreak").length;
   if (Math.max(explicitBreaks, renderedBreaks) >= MAX_PAGES) throw pageLimit();
-  return blocks;
+  return { blocks, layout };
+}
+
+async function wordImages(entries, layout) {
+  const images = new Map();
+  const rels = entries.find(entry => entry.filename === "word/_rels/document.xml.rels");
+  const wanted = new Set(layout.flatMap(item => item.images));
+  if (!rels || !wanted.size) return images;
+  const links = await zipXml(rels, 1024 * 1024);
+  let budget = 24 * 1024 * 1024;
+  for (const link of links.getElementsByTagNameNS("*", "Relationship")) {
+    const id = link.getAttribute("Id");
+    const path = link.getAttribute("Target") ?? "";
+    if (!wanted.has(id) || link.getAttribute("TargetMode") === "External") continue;
+    const match = /^media\/[^/\\]+\.(png|jpe?g|gif|webp)$/i.exec(path);
+    if (!match) continue;
+    const entry = entries.find(item => item.filename === "word/" + path);
+    if (!entry || entry.uncompressedSize > budget || entry.encrypted) continue;
+    const type = "image/" + match[1].toLowerCase().replace(/^jpg$/, "jpeg");
+    try {
+      const blob = await entry.getData(new globalThis.zip.BlobWriter(type), { useWebWorkers: false, checkSignature: true });
+      budget -= blob.size;
+      images.set(id, blob);
+    } catch {
+      // Some Word files have readable text but individual images with a bad ZIP checksum.
+      continue;
+    }
+  }
+  return images;
 }
 
 async function openDocx(file) {
@@ -99,9 +168,11 @@ async function openDocx(file) {
     const meta = props ? await zipXml(props, 256 * 1024) : null;
     const pageValue = Number(meta?.getElementsByTagNameNS("*", "Pages")[0]?.textContent);
     const pageEstimate = Number.isSafeInteger(pageValue) && pageValue > 0 ? pageValue : null;
-    const blocks = wordXmlBlocks(await zipXml(main));
     if (pageEstimate > MAX_PAGES) throw pageLimit();
-    return normalizeBlocks(blocks, { type: "DOCX", pageEstimate });
+    const styles = entries.find(entry => entry.filename === "word/styles.xml");
+    const { blocks, layout } = wordXmlBlocks(await zipXml(main), styles ? await zipXml(styles) : null);
+    const images = await wordImages(entries, layout);
+    return normalizeBlocks(blocks, { type: "DOCX", pageEstimate, layout, images });
   } finally {
     await zip.close();
   }
@@ -180,6 +251,7 @@ async function openPdf(file, progress) {
     disableFontFace: true,
     isEvalSupported: false,
   });
+  let retained = false;
   try {
     const pdf = await task.promise;
     if (pdf.numPages > MAX_PAGES) throw pageLimit();
@@ -202,12 +274,14 @@ async function openPdf(file, progress) {
     if (!blocks.length) {
       throw new InputError("В PDF отсутствует текстовый слой. Откройте версию с распознанным текстом или вставьте текст вручную.");
     }
-    return normalizeBlocks(blocks, { type: "PDF", pageCount: pdf.numPages, emptyPages });
+    const result = normalizeBlocks(blocks, { type: "PDF", pageCount: pdf.numPages, emptyPages, pdf });
+    retained = true;
+    return result;
   } catch (error) {
     if (error.name === "PasswordException") throw new InputError("PDF защищён паролем. Откройте копию без пароля.");
     throw error;
   } finally {
-    await task.destroy();
+    if (!retained) await task.destroy();
   }
 }
 

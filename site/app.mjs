@@ -1,5 +1,6 @@
 import { isFlagged, MODES } from "./analysis.mjs";
 import { InputError, readDocument, readPastedText } from "./documents.mjs";
+import { resetReader, selectView, showDocument, showPdf } from "./reader.mjs";
 
 const $ = id => document.getElementById(id);
 const languageNames = { ru: "Русский", en: "Английский" };
@@ -15,7 +16,7 @@ const pageSize = 12;
 
 const state = {
   source: "file", file: null, mode: 0, filter: "all", page: 0, busy: false,
-  models: null, result: null,
+  models: null, result: null, view: "document",
 };
 let modelRequest;
 
@@ -96,18 +97,26 @@ function selectFile(file) {
   configureInputs();
 }
 
-async function analyze({ sample = false } = {}) {
-  if (state.busy) return;
-  state.busy = true;
+function discardReport() {
+  resetReader();
+  void state.result?.pdf?.loadingTask.destroy();
   state.result = null;
   $("fragments").replaceChildren();
   $("results").hidden = true;
+  $("report-name").textContent = "";
+  message("report-note");
+}
+
+async function analyze({ sample = false } = {}) {
+  if (state.busy) return;
+  state.busy = true;
+  discardReport();
   message("error");
   message("status", "Читаем документ…");
   configureInputs();
+  let data;
   try {
     const { file, source } = state;
-    let data;
     if (source === "text") {
       data = readPastedText($("pasted").value, sample ? "Демонстрационный отчёт" : undefined);
     } else {
@@ -117,13 +126,15 @@ async function analyze({ sample = false } = {}) {
     message("status", "Сравниваем признаки текста…");
     const models = await loadModels();
     const fragments = await runAssessment(data.blocks, models);
-    const { blocks, ...details } = data;
-    state.result = { ...details, fragments };
+    state.result = { ...data, fragments };
+    state.view = "document";
     state.filter = "all";
     state.page = 0;
     render();
     $("results-title").focus();
   } catch (error) {
+    if (!state.result) void data?.pdf?.loadingTask.destroy();
+    discardReport();
     const description = error instanceof InputError ? error.message
       : "Проверка прервалась. Попробуйте открыть файл повторно или вставить текст вручную.";
     message("error", description);
@@ -145,36 +156,47 @@ function renderFragment(block, flagged) {
   const text = element("p", block.text);
   if (block.language) text.lang = block.language;
   node.append(meta, text);
+  if (block.formatting) node.append(element("p", "Оформление · " + block.formatting, "reader-note format"));
   if (flagged && block.reasons.length) node.append(element("p", block.reasons.join(" · "), "reasons"));
   return node;
 }
 
-function render() {
+function isMarked(fragment) {
+  return isFlagged(fragment, state.models, state.mode);
+}
+
+function render(refreshDocument = true) {
   if (!state.result) return;
   const { fragments, name, type, pageCount, pageEstimate, emptyPages } = state.result;
-  const isMarked = fragment => isFlagged(fragment, state.models, state.mode);
   const flagged = fragments.filter(isMarked);
+  const format = fragments.filter(fragment => fragment.formatting);
   const excluded = fragments.filter(fragment => fragment.excluded);
   const scored = fragments.length - excluded.length;
   $("report-name").textContent = [name, type, pageCount ? `Страниц ${pageCount}` : pageEstimate ? `Страниц по данным Word ${pageEstimate}` : ""]
     .filter(Boolean).join(" · ");
   $("flag-count").textContent = flagged.length;
+  $("format-count").textContent = format.filter(fragment => fragment.formatStart).length;
   $("scored-count").textContent = scored;
   $("excluded-count").textContent = excluded.length;
   const notes = [];
   if (scored === 0) notes.push("Для оценки нужен связный фрагмент от 35 слов на русском или английском.");
-  if (scored && flagged.length === 0) notes.push("При выбранной строгости отметок нет. Это оставляет возможность пропуска.");
+  if (scored && flagged.length === 0) notes.push("При выбранной строгости текстовая модель не выделила фрагменты.");
+  if (format.length) notes.push("Фиолетовым отмечены возможные следы вставки. Они сохраняются при смене строгости.");
   if (emptyPages?.length) {
     const preview = emptyPages.slice(0, 8).join(", ");
     notes.push(`Страницы без текстового слоя (${emptyPages.length}): ${preview}${emptyPages.length > 8 ? "…" : ""}.`);
   }
   if (type === "PDF") notes.push("Проверьте порядок извлечённого текста на страницах с колонками и таблицами.");
   message("report-note", notes.join(" "));
+  if (refreshDocument) {
+    showDocument(state.result, isMarked);
+    selectView(state.view, state.result, isMarked);
+  }
 
   document.querySelectorAll("[data-filter]").forEach(button => {
     button.setAttribute("aria-pressed", String(button.dataset.filter === state.filter));
   });
-  const filtered = { all: fragments, flagged, excluded }[state.filter];
+  const filtered = { all: fragments, flagged: fragments.filter(block => isMarked(block) || block.formatting), format, excluded }[state.filter];
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   state.page = Math.min(state.page, totalPages - 1);
   const start = state.page * pageSize;
@@ -188,7 +210,7 @@ function render() {
 }
 
 function renderMetrics(models) {
-  const nodes = [element("p", "Числа показывают, сколько фрагментов получило отметку в каждом режиме. Корпуса состоят преимущественно из аннотаций, эссе и отредактированных образцов. Эти замеры не переносятся напрямую на университетские работы.")];
+  const nodes = [element("p", "В таблицах показано число отметок на отложенных текстах с учётом длины фрагмента. Оформление файлов в этих корпусах отсутствует. Корпуса состоят преимущественно из аннотаций, эссе и отредактированных образцов. Эти замеры не переносятся напрямую на университетские работы.")];
   for (const [language, model] of Object.entries(models)) {
     nodes.push(element("h3", languageNames[language]));
     const scroll = element("div", "", "metrics-scroll");
@@ -222,9 +244,25 @@ document.querySelectorAll("[data-filter]").forEach(button => {
   button.addEventListener("click", () => {
     state.filter = button.dataset.filter;
     state.page = 0;
-    render();
+    render(false);
   });
 });
+document.querySelectorAll("[data-view]").forEach(button => {
+  button.addEventListener("click", () => {
+    state.view = button.dataset.view;
+    selectView(state.view, state.result, isMarked);
+  });
+});
+$("paper").addEventListener("click", event => {
+  const page = Number(event.target.dataset.pdfPage);
+  if (!page) return;
+  state.view = "pdf";
+  selectView(state.view, state.result, isMarked, page);
+  $("original").scrollIntoView({ block: "start" });
+});
+$("pdf-page").addEventListener("change", event => showPdf(state.result, Number(event.target.value), isMarked));
+$("pdf-back").addEventListener("click", () => showPdf(state.result, Number($("pdf-page").value) - 1, isMarked));
+$("pdf-forward").addEventListener("click", () => showPdf(state.result, Number($("pdf-page").value) + 1, isMarked));
 document.querySelectorAll("[data-method]").forEach(button => {
   button.addEventListener("click", () => { $("method").showModal(); });
 });
@@ -281,22 +319,18 @@ $("mode").addEventListener("change", event => {
 });
 $("previous").addEventListener("click", () => {
   state.page--;
-  render();
+  render(false);
 });
 $("next").addEventListener("click", () => {
   state.page++;
-  render();
+  render(false);
 });
 $("clear").addEventListener("click", () => {
-  state.result = null;
+  discardReport();
   state.file = null;
   $("pasted").value = "";
   $("drop-label").textContent = "Выберите файл";
   $("file-detail").textContent = "или перетащите PDF или DOCX сюда";
-  $("results").hidden = true;
-  $("fragments").replaceChildren();
-  $("report-name").textContent = "";
-  message("report-note");
   message("error");
   configureInputs();
   (state.source === "file" ? $("drop") : $("pasted")).focus();
